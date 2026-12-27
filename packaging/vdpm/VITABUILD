@@ -1,0 +1,26 @@
+pkgname=vitagcm
+pkgver=1.0.0
+pkgrel=1
+pkgdesc="Clean-room MIT-licensed GameCube OS, DVD ISO/FST, MEM1/ARAM, and CARD HLE library for PS Vita"
+arch=('vita')
+url="https://github.com/hypnomalice/VitaGCM"
+license=('MIT')
+options=('staticlibs')
+source=("https://github.com/hypnomalice/VitaGCM/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('0000000000000000000000000000000000000000000000000000000000000000')
+
+build() {
+  cd "VitaGCM-${pkgver}"
+  mkdir -p build && cd build
+  cmake .. \
+    -DCMAKE_TOOLCHAIN_FILE="${VITASDK}/share/vita.toolchain.cmake" \
+    -DCMAKE_INSTALL_PREFIX="${prefix}" \
+    -DCMAKE_BUILD_TYPE=Release
+  make -j"$(nproc)"
+}
+
+package() {
+  cd "VitaGCM-${pkgver}/build"
+  make DESTDIR="${pkgdir}" install
+  install -Dm644 ../LICENSE "${pkgdir}${prefix}/share/licenses/${pkgname}/LICENSE"
+}

@@ -1,0 +1,10 @@
+prefix=@CMAKE_INSTALL_PREFIX@
+exec_prefix=${prefix}
+libdir=${exec_prefix}/@CMAKE_INSTALL_LIBDIR@
+includedir=${exec_prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+
+Name: VitaGCM
+Description: Clean-room MIT-licensed GameCube OS, DVD ISO/FST, MEM1/ARAM, and CARD HLE library for PS Vita
+Version: @PROJECT_VERSION@
+Libs: -L${libdir} -lVitaGCM -lm
+Cflags: -I${includedir}
