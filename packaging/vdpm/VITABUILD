@@ -7,7 +7,7 @@ url="https://github.com/hypnomalice/VitaGCM"
 license=('MIT')
 options=('staticlibs')
 source=("https://github.com/hypnomalice/VitaGCM/archive/refs/tags/v${pkgver}.tar.gz")
-sha256sums=('0000000000000000000000000000000000000000000000000000000000000000')
+sha256sums=('9caba6b08f4bfdd26b4e318980b3ffb677c2d84628199225b5a3fd453a0356df')
 
 build() {
   cd "VitaGCM-${pkgver}"
