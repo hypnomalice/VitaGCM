@@ -48,6 +48,7 @@ else()
     )
     target_link_libraries(VitaGCM PUBLIC
         SceKernelThreadMgr_stub
+        SceKernelDmacMgr_stub
         SceSysmem_stub
         SceIofilemgr_stub
         m
@@ -90,7 +91,7 @@ if(VITAGCM_HOST_ONLY)
     endif()
     set(VITAGCM_PC_CFLAGS " -DVITAGCM_HOST_ONLY=1")
 else()
-    set(VITAGCM_PC_LIBS " -lSceKernelThreadMgr_stub -lSceSysmem_stub -lSceIofilemgr_stub -lm")
+    set(VITAGCM_PC_LIBS " -lSceKernelThreadMgr_stub -lSceKernelDmacMgr_stub -lSceSysmem_stub -lSceIofilemgr_stub -lm")
     set(VITAGCM_PC_CFLAGS " -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard")
 endif()
 configure_file(

@@ -4,8 +4,11 @@
 #include <string.h>
 
 #if defined(__vita__) && !defined(VITAGCM_HOST_ONLY)
+#include <psp2/kernel/dmac.h>
 #include <psp2/kernel/sysmem.h>
 #endif
+
+#define VGCM_DMAC_THRESHOLD 16384u
 
 struct VgcmMem {
     uint8_t *mem1;
@@ -149,13 +152,28 @@ VgcmResult vgcm_ar_dma(VgcmMem *mem, VgcmArDmaDir dir,
     void *ap = vgcm_aram_ptr(mem, aram_addr, length);
     if (!mp || !ap) return VGCM_ERR_OUT_OF_RANGE;
 
+    void *dst_p = NULL;
+    const void *src_p = NULL;
     if (dir == VGCM_AR_MRAM_TO_ARAM) {
-        memcpy(ap, mp, length);
+        dst_p = ap;
+        src_p = mp;
     } else if (dir == VGCM_AR_ARAM_TO_MRAM) {
-        memcpy(mp, ap, length);
+        dst_p = mp;
+        src_p = ap;
     } else {
         return VGCM_ERR_INVALID_ARG;
     }
+
+#if defined(__vita__) && !defined(VITAGCM_HOST_ONLY)
+    if (length >= VGCM_DMAC_THRESHOLD &&
+        ((((uintptr_t)dst_p | (uintptr_t)src_p) & 3u) == 0u)) {
+        sceDmacMemcpy(dst_p, src_p, length);
+    } else {
+        memcpy(dst_p, src_p, length);
+    }
+#else
+    memcpy(dst_p, src_p, length);
+#endif
 
     mem->ar_dma_count++;
     mem->ar_dma_bytes += (uint64_t)length;
