@@ -75,9 +75,10 @@ VgcmThread *vgcm_thread_create(const char *name, VgcmThreadFn fn, void *user,
     t->user = user;
     int prio = priority > 0 ? priority : 0x10000100;
     int stack = (int)(stack_bytes ? stack_bytes : 65536u);
+    /* Pin background helper threads to Core 2 (0x40000) to avoid contending with Core 0 */
     t->uid = sceKernelCreateThread(name ? name : "vgcm_thr",
                                    vgcm_vita_thread_trampoline,
-                                   prio, stack, 0, 0, NULL);
+                                   prio, stack, 0, 0x40000, NULL);
     if (t->uid < 0) {
         free(t);
         return NULL;

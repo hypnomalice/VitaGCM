@@ -15,8 +15,10 @@
 #if defined(__vita__) && !defined(VITAGCM_HOST_ONLY)
 #include <psp2/io/dirent.h>
 #include <psp2/io/stat.h>
+#include <psp2/kernel/threadmgr.h>
 #else
 #include <dirent.h>
+#include <pthread.h>
 #include <sys/stat.h>
 #endif
 
@@ -54,6 +56,13 @@ struct VgcmDvd {
     volatile bool   stop_worker;
     VgcmDvdAsyncReq *q_head;
     VgcmDvdAsyncReq *q_tail;
+#if defined(__vita__) && !defined(VITAGCM_HOST_ONLY)
+    SceUID          wake_sema;
+#else
+    pthread_mutex_t wake_mtx;
+    pthread_cond_t  wake_cond;
+    bool            wake_inited;
+#endif
 };
 
 static int strcasecmp_ascii(const char *a, const char *b) {
@@ -96,9 +105,21 @@ static bool dvd_push_node(VgcmDvd *dvd, const DvdFstNode *node) {
     return true;
 }
 
+static void dvd_signal_worker(VgcmDvd *dvd) {
+#if defined(__vita__) && !defined(VITAGCM_HOST_ONLY)
+    if (dvd->wake_sema >= 0) sceKernelSignalSema(dvd->wake_sema, 1);
+#else
+    if (dvd->wake_inited) {
+        pthread_mutex_lock(&dvd->wake_mtx);
+        pthread_cond_signal(&dvd->wake_cond);
+        pthread_mutex_unlock(&dvd->wake_mtx);
+    }
+#endif
+}
+
 static void dvd_worker_loop(void *arg) {
     VgcmDvd *dvd = (VgcmDvd *)arg;
-    while (!dvd->stop_worker) {
+    for (;;) {
         vgcm_mutex_lock(dvd->q_mtx);
         VgcmDvdAsyncReq *req = dvd->q_head;
         if (req) {
@@ -106,10 +127,20 @@ static void dvd_worker_loop(void *arg) {
             if (!dvd->q_head) dvd->q_tail = NULL;
             req->next = NULL;
         }
+        bool stopping = dvd->stop_worker;
         vgcm_mutex_unlock(dvd->q_mtx);
 
         if (!req) {
-            vgcm_os_sleep_us(1000u);
+            if (stopping) break;
+#if defined(__vita__) && !defined(VITAGCM_HOST_ONLY)
+            sceKernelWaitSema(dvd->wake_sema, 1, NULL);
+#else
+            pthread_mutex_lock(&dvd->wake_mtx);
+            if (!dvd->stop_worker && !dvd->q_head) {
+                pthread_cond_wait(&dvd->wake_cond, &dvd->wake_mtx);
+            }
+            pthread_mutex_unlock(&dvd->wake_mtx);
+#endif
             continue;
         }
 
@@ -123,9 +154,20 @@ static void dvd_worker_loop(void *arg) {
 }
 
 static bool dvd_start_worker(VgcmDvd *dvd) {
+#if defined(__vita__) && !defined(VITAGCM_HOST_ONLY)
+    dvd->wake_sema = -1;
+#endif
     dvd->io_mtx = vgcm_mutex_create("vgcm_dvd_io");
     dvd->q_mtx  = vgcm_mutex_create("vgcm_dvd_q");
     if (!dvd->io_mtx || !dvd->q_mtx) return false;
+#if defined(__vita__) && !defined(VITAGCM_HOST_ONLY)
+    dvd->wake_sema = sceKernelCreateSema("vgcm_dvd_wake", 0, 0, 1024, NULL);
+    if (dvd->wake_sema < 0) return false;
+#else
+    pthread_mutex_init(&dvd->wake_mtx, NULL);
+    pthread_cond_init(&dvd->wake_cond, NULL);
+    dvd->wake_inited = true;
+#endif
     dvd->stop_worker = false;
     dvd->worker = vgcm_thread_create("vgcm_dvd_thr", dvd_worker_loop, dvd, 65536u, 0);
     return dvd->worker != NULL;
@@ -414,9 +456,22 @@ void vgcm_dvd_unmount(VgcmDvd *dvd) {
     if (!dvd) return;
     if (dvd->worker) {
         dvd->stop_worker = true;
+        dvd_signal_worker(dvd);
         vgcm_thread_join_and_destroy(dvd->worker);
         dvd->worker = NULL;
     }
+#if defined(__vita__) && !defined(VITAGCM_HOST_ONLY)
+    if (dvd->wake_sema >= 0) {
+        sceKernelDeleteSema(dvd->wake_sema);
+        dvd->wake_sema = -1;
+    }
+#else
+    if (dvd->wake_inited) {
+        pthread_cond_destroy(&dvd->wake_cond);
+        pthread_mutex_destroy(&dvd->wake_mtx);
+        dvd->wake_inited = false;
+    }
+#endif
     if (dvd->q_mtx) vgcm_mutex_destroy(dvd->q_mtx);
     if (dvd->io_mtx) vgcm_mutex_destroy(dvd->io_mtx);
     if (dvd->iso_fp) fclose(dvd->iso_fp);
@@ -544,6 +599,7 @@ VgcmDvdAsyncReq *vgcm_dvd_read_async(VgcmDvdFile *file, void *dst, uint32_t leng
         dvd->q_tail = req;
     }
     vgcm_mutex_unlock(dvd->q_mtx);
+    dvd_signal_worker(dvd);
     return req;
 }
 
