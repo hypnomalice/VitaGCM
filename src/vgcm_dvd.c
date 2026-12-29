@@ -3,6 +3,9 @@
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
+#ifndef _FILE_OFFSET_BITS
+#define _FILE_OFFSET_BITS 64
+#endif
 #endif
 
 #include <vitagcm/vitagcm_dvd.h>
@@ -14,17 +17,23 @@
 
 #if defined(__vita__) && !defined(VITAGCM_HOST_ONLY)
 #include <psp2/io/dirent.h>
+#include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
 #include <psp2/kernel/threadmgr.h>
 #else
 #include <dirent.h>
 #include <pthread.h>
 #include <sys/stat.h>
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #endif
 
 typedef struct DvdFstNode {
     bool     is_dir;
-    uint32_t offset;
+    uint32_t offset;       /* Raw FST offset (for VgcmDvdEntry / VgcmDvdFile compatibility) */
+    uint64_t disc_offset;  /* True 64-bit byte offset on disc (scaled << 2 on Wii ISOs) */
     uint32_t length;
     char     path[256];
     char     host_path[512];
@@ -37,31 +46,48 @@ struct VgcmDvdAsyncReq {
     uint32_t         offset;
     VgcmDvdCallback  cb;
     void            *user;
-    volatile int32_t status;
-    volatile int32_t result;
+    int32_t          status;
+    int32_t          result;
     struct VgcmDvdAsyncReq *next;
+#if defined(__vita__) && !defined(VITAGCM_HOST_ONLY)
+    SceUID           done_sema;
+    bool             sema_consumed;
+#else
+    pthread_mutex_t  done_mtx;
+    pthread_cond_t   done_cond;
+    bool             done_flag;
+#endif
 };
 
 struct VgcmDvd {
-    bool            is_iso;
-    FILE           *iso_fp;
-    uint64_t        iso_size;
-    VgcmDiscHeader  header;
-    DvdFstNode     *nodes;
-    uint32_t        node_count;
-    uint32_t        node_cap;
-    VgcmMutex      *io_mtx;
-    VgcmMutex      *q_mtx;
-    VgcmThread     *worker;
-    volatile bool   stop_worker;
+    bool             is_iso;
+    bool             is_wii;
+#if defined(__vita__) && !defined(VITAGCM_HOST_ONLY)
+    SceUID           iso_fd;
+#else
+    FILE            *iso_fp;
+#endif
+    uint64_t         iso_size;
+    uint64_t         dol_offset64;
+    uint64_t         fst_offset64;
+    VgcmDiscHeader   header;
+    DvdFstNode      *nodes;
+    uint32_t         node_count;
+    uint32_t         node_cap;
+    int32_t         *path_ht;       /* Case-folded FNV-1a open-addressed hash table (-1 = empty) */
+    uint32_t         path_ht_mask;  /* table_size - 1 */
+    VgcmMutex       *io_mtx;
+    VgcmThread      *worker;
+    bool             stop_worker;
     VgcmDvdAsyncReq *q_head;
     VgcmDvdAsyncReq *q_tail;
 #if defined(__vita__) && !defined(VITAGCM_HOST_ONLY)
-    SceUID          wake_sema;
+    VgcmMutex       *q_mtx;
+    SceUID           wake_sema;
 #else
-    pthread_mutex_t wake_mtx;
-    pthread_cond_t  wake_cond;
-    bool            wake_inited;
+    pthread_mutex_t  wake_mtx;
+    pthread_cond_t   wake_cond;
+    bool             wake_inited;
 #endif
 };
 
@@ -72,6 +98,15 @@ static int strcasecmp_ascii(const char *a, const char *b) {
         if (ca != cb) return ca - cb;
     }
     return tolower((unsigned char)*a) - tolower((unsigned char)*b);
+}
+
+static uint32_t fnv1a_lower(const char *s) {
+    uint32_t h = 2166136261u;
+    while (*s) {
+        h ^= (uint8_t)tolower((unsigned char)*s++);
+        h *= 16777619u;
+    }
+    return h;
 }
 
 static void normalize_gc_path(const char *in, char *out, size_t out_sz) {
@@ -105,23 +140,92 @@ static bool dvd_push_node(VgcmDvd *dvd, const DvdFstNode *node) {
     return true;
 }
 
-static void dvd_signal_worker(VgcmDvd *dvd) {
-#if defined(__vita__) && !defined(VITAGCM_HOST_ONLY)
-    if (dvd->wake_sema >= 0) sceKernelSignalSema(dvd->wake_sema, 1);
-#else
-    if (dvd->wake_inited) {
-        pthread_mutex_lock(&dvd->wake_mtx);
-        pthread_cond_signal(&dvd->wake_cond);
-        pthread_mutex_unlock(&dvd->wake_mtx);
+static bool dvd_build_path_hash(VgcmDvd *dvd) {
+    free(dvd->path_ht);
+    dvd->path_ht = NULL;
+    dvd->path_ht_mask = 0u;
+    if (dvd->node_count == 0u) return true;
+
+    uint32_t cap = 16u;
+    uint32_t min_cap = dvd->node_count * 2u;
+    if (min_cap < dvd->node_count) return false; /* overflow */
+    while (cap < min_cap && cap < (1u << 30)) {
+        cap <<= 1;
     }
+    int32_t *ht = (int32_t *)malloc((size_t)cap * sizeof(int32_t));
+    if (!ht) return false;
+    for (uint32_t i = 0; i < cap; ++i) ht[i] = -1;
+
+    uint32_t mask = cap - 1u;
+    for (uint32_t i = 0; i < dvd->node_count; ++i) {
+        uint32_t slot = fnv1a_lower(dvd->nodes[i].path) & mask;
+        for (;;) {
+            if (ht[slot] < 0) {
+                ht[slot] = (int32_t)i;
+                break;
+            }
+            if (strcasecmp_ascii(dvd->nodes[ht[slot]].path, dvd->nodes[i].path) == 0) {
+                break; /* preserve first match like linear scan */
+            }
+            slot = (slot + 1u) & mask;
+        }
+    }
+    dvd->path_ht = ht;
+    dvd->path_ht_mask = mask;
+    return true;
+}
+
+#if defined(__vita__) && !defined(VITAGCM_HOST_ONLY)
+static int32_t vita_pread_all(SceUID fd, void *dst, uint32_t length, uint64_t offset) {
+    uint8_t *out = (uint8_t *)dst;
+    uint32_t total = 0u;
+    while (total < length) {
+        int r = sceIoPread(fd, out + total, (SceSize)(length - total), (SceOff)(offset + total));
+        if (r < 0) return (total > 0u) ? (int32_t)total : VGCM_ERR_IO;
+        if (r == 0) break;
+        total += (uint32_t)r;
+    }
+    return (int32_t)total;
+}
+#else
+static bool host_fseek64(FILE *fp, uint64_t off, int whence) {
+#if defined(_WIN32)
+    return _fseeki64(fp, (__int64)off, whence) == 0;
+#else
+    return fseeko(fp, (off_t)off, whence) == 0;
 #endif
 }
+
+static int64_t host_ftell64(FILE *fp) {
+#if defined(_WIN32)
+    return (int64_t)_ftelli64(fp);
+#else
+    return (int64_t)ftello(fp);
+#endif
+}
+
+#if !defined(_WIN32)
+static int32_t posix_pread_all(int fd, void *dst, uint32_t length, uint64_t offset) {
+    uint8_t *out = (uint8_t *)dst;
+    uint32_t total = 0u;
+    while (total < length) {
+        ssize_t r = pread(fd, out + total, (size_t)(length - total), (off_t)(offset + total));
+        if (r < 0) return (total > 0u) ? (int32_t)total : VGCM_ERR_IO;
+        if (r == 0) break;
+        total += (uint32_t)r;
+    }
+    return (int32_t)total;
+}
+#endif
+#endif
 
 static void dvd_worker_loop(void *arg) {
     VgcmDvd *dvd = (VgcmDvd *)arg;
     for (;;) {
+        VgcmDvdAsyncReq *req = NULL;
+#if defined(__vita__) && !defined(VITAGCM_HOST_ONLY)
         vgcm_mutex_lock(dvd->q_mtx);
-        VgcmDvdAsyncReq *req = dvd->q_head;
+        req = dvd->q_head;
         if (req) {
             dvd->q_head = req->next;
             if (!dvd->q_head) dvd->q_tail = NULL;
@@ -132,40 +236,61 @@ static void dvd_worker_loop(void *arg) {
 
         if (!req) {
             if (stopping) break;
-#if defined(__vita__) && !defined(VITAGCM_HOST_ONLY)
             sceKernelWaitSema(dvd->wake_sema, 1, NULL);
-#else
-            pthread_mutex_lock(&dvd->wake_mtx);
-            if (!dvd->stop_worker && !dvd->q_head) {
-                pthread_cond_wait(&dvd->wake_cond, &dvd->wake_mtx);
-            }
-            pthread_mutex_unlock(&dvd->wake_mtx);
-#endif
             continue;
         }
+#else
+        pthread_mutex_lock(&dvd->wake_mtx);
+        while (!dvd->q_head && !dvd->stop_worker) {
+            pthread_cond_wait(&dvd->wake_cond, &dvd->wake_mtx);
+        }
+        req = dvd->q_head;
+        if (req) {
+            dvd->q_head = req->next;
+            if (!dvd->q_head) dvd->q_tail = NULL;
+            req->next = NULL;
+        }
+        bool stopping = (!req && dvd->stop_worker);
+        pthread_mutex_unlock(&dvd->wake_mtx);
+
+        if (stopping) break;
+        if (!req) continue;
+#endif
 
         int32_t n = vgcm_dvd_read_sync(&req->file, req->dst, req->length, req->offset);
         req->result = n;
-        req->status = (n >= 0) ? VGCM_DVD_STATE_DONE : VGCM_DVD_STATE_ERROR;
         if (req->cb) {
             req->cb(n, &req->file, req->user);
         }
+        int32_t final_status = (n >= 0) ? VGCM_DVD_STATE_DONE : VGCM_DVD_STATE_ERROR;
+
+#if defined(__vita__) && !defined(VITAGCM_HOST_ONLY)
+        __atomic_store_n(&req->status, final_status, __ATOMIC_RELEASE);
+        sceKernelSignalSema(req->done_sema, 1);
+#else
+        pthread_mutex_lock(&req->done_mtx);
+        req->done_flag = true;
+        __atomic_store_n(&req->status, final_status, __ATOMIC_RELEASE);
+        pthread_cond_broadcast(&req->done_cond);
+        pthread_mutex_unlock(&req->done_mtx);
+#endif
     }
 }
 
 static bool dvd_start_worker(VgcmDvd *dvd) {
-#if defined(__vita__) && !defined(VITAGCM_HOST_ONLY)
-    dvd->wake_sema = -1;
-#endif
     dvd->io_mtx = vgcm_mutex_create("vgcm_dvd_io");
-    dvd->q_mtx  = vgcm_mutex_create("vgcm_dvd_q");
-    if (!dvd->io_mtx || !dvd->q_mtx) return false;
+    if (!dvd->io_mtx) return false;
 #if defined(__vita__) && !defined(VITAGCM_HOST_ONLY)
-    dvd->wake_sema = sceKernelCreateSema("vgcm_dvd_wake", 0, 0, 1024, NULL);
+    dvd->q_mtx = vgcm_mutex_create("vgcm_dvd_q");
+    if (!dvd->q_mtx) return false;
+    dvd->wake_sema = sceKernelCreateSema("vgcm_dvd_wake", 0, 0, 65535, NULL);
     if (dvd->wake_sema < 0) return false;
 #else
-    pthread_mutex_init(&dvd->wake_mtx, NULL);
-    pthread_cond_init(&dvd->wake_cond, NULL);
+    if (pthread_mutex_init(&dvd->wake_mtx, NULL) != 0) return false;
+    if (pthread_cond_init(&dvd->wake_cond, NULL) != 0) {
+        pthread_mutex_destroy(&dvd->wake_mtx);
+        return false;
+    }
     dvd->wake_inited = true;
 #endif
     dvd->stop_worker = false;
@@ -181,6 +306,7 @@ static bool parse_iso_fst(VgcmDvd *dvd, const uint8_t *fst, uint32_t fst_size) {
     uint32_t str_table_off = num_entries * 12u;
     const char *str_table = (const char *)(fst + str_table_off);
     uint32_t str_table_len = fst_size - str_table_off;
+    uint32_t shift = dvd->is_wii ? 2u : 0u;
 
     /* Stack of parent directory end indices and path lengths */
     uint32_t dir_end_stack[64];
@@ -200,19 +326,27 @@ static bool parse_iso_fst(VgcmDvd *dvd, const uint8_t *fst, uint32_t fst_size) {
         const uint8_t *ent = fst + i * 12u;
         uint8_t flags = ent[0];
         uint32_t name_off = ((uint32_t)ent[1] << 16) | ((uint32_t)ent[2] << 8) | (uint32_t)ent[3];
-        uint32_t offset = vgcm_read_be32(ent + 4);
+        uint32_t raw_offset = vgcm_read_be32(ent + 4);
         uint32_t length = vgcm_read_be32(ent + 8);
 
         DvdFstNode node;
         memset(&node, 0, sizeof(node));
         node.is_dir = (flags != 0);
-        node.offset = offset;
+        node.offset = raw_offset;
+        node.disc_offset = node.is_dir ? 0ull : ((uint64_t)raw_offset << shift);
         node.length = length;
 
         if (i == 0) {
             strcpy(node.path, "/");
         } else {
-            const char *name = (name_off < str_table_len) ? (str_table + name_off) : "";
+            const char *name = "";
+            if (name_off < str_table_len) {
+                const char *cand = str_table + name_off;
+                if (!memchr(cand, '\0', str_table_len - name_off)) {
+                    return false; /* Unterminated FST string entry */
+                }
+                name = cand;
+            }
             char raw_path[256];
             if (cur_len == 0) {
                 snprintf(raw_path, sizeof(raw_path), "/%s", name);
@@ -245,89 +379,143 @@ VgcmDvd *vgcm_dvd_mount_iso(const char *iso_path, VgcmResult *out_err) {
         return NULL;
     }
 
+    uint8_t hdr[VGCM_DVD_HEADER_SIZE];
+    uint64_t iso_size = 0ull;
+
+#if defined(__vita__) && !defined(VITAGCM_HOST_ONLY)
+    SceUID fd = sceIoOpen(iso_path, SCE_O_RDONLY, 0);
+    if (fd < 0) {
+        if (out_err) *out_err = VGCM_ERR_IO;
+        return NULL;
+    }
+    SceOff fsz = sceIoLseek(fd, 0, SCE_SEEK_END);
+    if (fsz < (SceOff)VGCM_DVD_HEADER_SIZE) {
+        sceIoClose(fd);
+        if (out_err) *out_err = (fsz < 0) ? VGCM_ERR_IO : VGCM_ERR_BAD_FORMAT;
+        return NULL;
+    }
+    iso_size = (uint64_t)fsz;
+    if (vita_pread_all(fd, hdr, (uint32_t)sizeof(hdr), 0ull) != (int32_t)sizeof(hdr)) {
+        sceIoClose(fd);
+        if (out_err) *out_err = VGCM_ERR_IO;
+        return NULL;
+    }
+#else
     FILE *fp = fopen(iso_path, "rb");
     if (!fp) {
         if (out_err) *out_err = VGCM_ERR_IO;
         return NULL;
     }
-
-    if (fseek(fp, 0, SEEK_END) != 0) {
+    if (!host_fseek64(fp, 0ull, SEEK_END)) {
         fclose(fp);
         if (out_err) *out_err = VGCM_ERR_IO;
         return NULL;
     }
-    long fsz = ftell(fp);
-    if (fsz < (long)VGCM_DVD_HEADER_SIZE) {
+    int64_t fsz = host_ftell64(fp);
+    if (fsz < (int64_t)VGCM_DVD_HEADER_SIZE) {
         fclose(fp);
-        if (out_err) *out_err = VGCM_ERR_BAD_FORMAT;
+        if (out_err) *out_err = (fsz < 0) ? VGCM_ERR_IO : VGCM_ERR_BAD_FORMAT;
         return NULL;
     }
-    rewind(fp);
-
-    uint8_t hdr[VGCM_DVD_HEADER_SIZE];
-    if (fread(hdr, 1, sizeof(hdr), fp) != sizeof(hdr)) {
+    iso_size = (uint64_t)fsz;
+    if (!host_fseek64(fp, 0ull, SEEK_SET) || fread(hdr, 1, sizeof(hdr), fp) != sizeof(hdr)) {
         fclose(fp);
         if (out_err) *out_err = VGCM_ERR_IO;
         return NULL;
     }
+#endif
 
     uint32_t gc_magic  = vgcm_read_be32(hdr + 0x1C);
     uint32_t wii_magic = vgcm_read_be32(hdr + 0x18);
     if (gc_magic != VGCM_DISC_MAGIC_GC && wii_magic != VGCM_DISC_MAGIC_WII) {
+#if defined(__vita__) && !defined(VITAGCM_HOST_ONLY)
+        sceIoClose(fd);
+#else
         fclose(fp);
+#endif
         if (out_err) *out_err = VGCM_ERR_BAD_FORMAT;
         return NULL;
     }
 
     VgcmDvd *dvd = (VgcmDvd *)calloc(1, sizeof(VgcmDvd));
     if (!dvd) {
+#if defined(__vita__) && !defined(VITAGCM_HOST_ONLY)
+        sceIoClose(fd);
+#else
         fclose(fp);
+#endif
         if (out_err) *out_err = VGCM_ERR_NO_MEM;
         return NULL;
     }
+#if defined(__vita__) && !defined(VITAGCM_HOST_ONLY)
+    dvd->wake_sema = -1;
+    dvd->iso_fd    = fd;
+#else
+    dvd->iso_fp    = fp;
+#endif
 
-    dvd->is_iso = true;
-    dvd->iso_fp = fp;
-    dvd->iso_size = (uint64_t)fsz;
+    bool is_wii = (gc_magic != VGCM_DISC_MAGIC_GC && wii_magic == VGCM_DISC_MAGIC_WII);
+    uint32_t shift = is_wii ? 2u : 0u;
+
+    dvd->is_iso   = true;
+    dvd->is_wii   = is_wii;
+    dvd->iso_size = iso_size;
     memcpy(dvd->header.game_id, hdr + 0x00, 6);
     dvd->header.game_id[6] = '\0';
-    dvd->header.disc_number = hdr[0x06];
-    dvd->header.disc_version = hdr[0x07];
+    dvd->header.disc_number     = hdr[0x06];
+    dvd->header.disc_version    = hdr[0x07];
     dvd->header.audio_streaming = hdr[0x08];
     dvd->header.stream_buf_size = hdr[0x09];
-    dvd->header.magic = (gc_magic == VGCM_DISC_MAGIC_GC) ? gc_magic : wii_magic;
+    dvd->header.magic           = is_wii ? wii_magic : gc_magic;
     memcpy(dvd->header.game_name, hdr + 0x20, 64);
-    dvd->header.game_name[64] = '\0';
-    dvd->header.dol_offset   = vgcm_read_be32(hdr + 0x420);
-    dvd->header.fst_offset   = vgcm_read_be32(hdr + 0x424);
-    dvd->header.fst_size     = vgcm_read_be32(hdr + 0x428);
-    dvd->header.fst_max_size = vgcm_read_be32(hdr + 0x42C);
+    dvd->header.game_name[64]   = '\0';
 
-    if (dvd->header.fst_size < 12u ||
-        (uint64_t)dvd->header.fst_offset + (uint64_t)dvd->header.fst_size > dvd->iso_size) {
+    uint32_t raw_dol_off = vgcm_read_be32(hdr + 0x420);
+    uint32_t raw_fst_off = vgcm_read_be32(hdr + 0x424);
+    uint32_t raw_fst_sz  = vgcm_read_be32(hdr + 0x428);
+    uint32_t raw_fst_max = vgcm_read_be32(hdr + 0x42C);
+
+    dvd->dol_offset64 = (uint64_t)raw_dol_off << shift;
+    dvd->fst_offset64 = (uint64_t)raw_fst_off << shift;
+    uint64_t fst_size64 = (uint64_t)raw_fst_sz << shift;
+    uint64_t fst_max64  = (uint64_t)raw_fst_max << shift;
+
+    dvd->header.dol_offset   = (uint32_t)dvd->dol_offset64;
+    dvd->header.fst_offset   = (uint32_t)dvd->fst_offset64;
+    dvd->header.fst_size     = (fst_size64 <= UINT32_MAX) ? (uint32_t)fst_size64 : 0u;
+    dvd->header.fst_max_size = (fst_max64 <= UINT32_MAX) ? (uint32_t)fst_max64 : 0u;
+
+    if (fst_size64 < 12ull || fst_size64 > (64ull * 1024ull * 1024ull) ||
+        dvd->fst_offset64 > dvd->iso_size || fst_size64 > dvd->iso_size - dvd->fst_offset64) {
         vgcm_dvd_unmount(dvd);
         if (out_err) *out_err = VGCM_ERR_BAD_FORMAT;
         return NULL;
     }
 
-    uint8_t *fst_buf = (uint8_t *)malloc(dvd->header.fst_size);
+    uint32_t fst_size = (uint32_t)fst_size64;
+    uint8_t *fst_buf = (uint8_t *)malloc(fst_size);
     if (!fst_buf) {
         vgcm_dvd_unmount(dvd);
         if (out_err) *out_err = VGCM_ERR_NO_MEM;
         return NULL;
     }
 
-    if (fseek(fp, (long)dvd->header.fst_offset, SEEK_SET) != 0 ||
-        fread(fst_buf, 1, dvd->header.fst_size, fp) != dvd->header.fst_size) {
+#if defined(__vita__) && !defined(VITAGCM_HOST_ONLY)
+    bool read_ok = (vita_pread_all(dvd->iso_fd, fst_buf, fst_size, dvd->fst_offset64) == (int32_t)fst_size);
+#else
+    bool read_ok = (host_fseek64(dvd->iso_fp, dvd->fst_offset64, SEEK_SET) &&
+                    fread(fst_buf, 1, fst_size, dvd->iso_fp) == fst_size);
+#endif
+    if (!read_ok) {
         free(fst_buf);
         vgcm_dvd_unmount(dvd);
         if (out_err) *out_err = VGCM_ERR_IO;
         return NULL;
     }
 
-    bool ok = parse_iso_fst(dvd, fst_buf, dvd->header.fst_size);
+    bool ok = parse_iso_fst(dvd, fst_buf, fst_size);
     free(fst_buf);
-    if (!ok || !dvd_start_worker(dvd)) {
+    if (!ok || !dvd_build_path_hash(dvd) || !dvd_start_worker(dvd)) {
         vgcm_dvd_unmount(dvd);
         if (out_err) *out_err = ok ? VGCM_ERR_NO_MEM : VGCM_ERR_BAD_FORMAT;
         return NULL;
@@ -427,6 +615,10 @@ VgcmDvd *vgcm_dvd_mount_dir(const char *root_dir, VgcmResult *out_err) {
         if (out_err) *out_err = VGCM_ERR_NO_MEM;
         return NULL;
     }
+#if defined(__vita__) && !defined(VITAGCM_HOST_ONLY)
+    dvd->wake_sema = -1;
+    dvd->iso_fd    = -1;
+#endif
     dvd->is_iso = false;
     snprintf(dvd->header.game_id, sizeof(dvd->header.game_id), "DIRMNT");
     snprintf(dvd->header.game_name, sizeof(dvd->header.game_name), "Extracted Directory");
@@ -444,7 +636,7 @@ VgcmDvd *vgcm_dvd_mount_dir(const char *root_dir, VgcmResult *out_err) {
     }
     dvd->nodes[0].length = dvd->node_count;
 
-    if (!dvd_start_worker(dvd)) {
+    if (!dvd_build_path_hash(dvd) || !dvd_start_worker(dvd)) {
         vgcm_dvd_unmount(dvd);
         if (out_err) *out_err = VGCM_ERR_NO_MEM;
         return NULL;
@@ -455,8 +647,17 @@ VgcmDvd *vgcm_dvd_mount_dir(const char *root_dir, VgcmResult *out_err) {
 void vgcm_dvd_unmount(VgcmDvd *dvd) {
     if (!dvd) return;
     if (dvd->worker) {
+#if defined(__vita__) && !defined(VITAGCM_HOST_ONLY)
+        vgcm_mutex_lock(dvd->q_mtx);
         dvd->stop_worker = true;
-        dvd_signal_worker(dvd);
+        vgcm_mutex_unlock(dvd->q_mtx);
+        if (dvd->wake_sema >= 0) sceKernelSignalSema(dvd->wake_sema, 1);
+#else
+        pthread_mutex_lock(&dvd->wake_mtx);
+        dvd->stop_worker = true;
+        pthread_cond_broadcast(&dvd->wake_cond);
+        pthread_mutex_unlock(&dvd->wake_mtx);
+#endif
         vgcm_thread_join_and_destroy(dvd->worker);
         dvd->worker = NULL;
     }
@@ -465,16 +666,24 @@ void vgcm_dvd_unmount(VgcmDvd *dvd) {
         sceKernelDeleteSema(dvd->wake_sema);
         dvd->wake_sema = -1;
     }
+    if (dvd->q_mtx) vgcm_mutex_destroy(dvd->q_mtx);
+    if (dvd->iso_fd >= 0) {
+        sceIoClose(dvd->iso_fd);
+        dvd->iso_fd = -1;
+    }
 #else
     if (dvd->wake_inited) {
         pthread_cond_destroy(&dvd->wake_cond);
         pthread_mutex_destroy(&dvd->wake_mtx);
         dvd->wake_inited = false;
     }
+    if (dvd->iso_fp) {
+        fclose(dvd->iso_fp);
+        dvd->iso_fp = NULL;
+    }
 #endif
-    if (dvd->q_mtx) vgcm_mutex_destroy(dvd->q_mtx);
     if (dvd->io_mtx) vgcm_mutex_destroy(dvd->io_mtx);
-    if (dvd->iso_fp) fclose(dvd->iso_fp);
+    free(dvd->path_ht);
     free(dvd->nodes);
     free(dvd);
 }
@@ -503,6 +712,17 @@ int32_t vgcm_dvd_convert_path_to_entrynum(const VgcmDvd *dvd, const char *path) 
     if (!dvd || !path || !path[0]) return -1;
     char norm[256];
     normalize_gc_path(path, norm, sizeof(norm));
+    if (dvd->path_ht) {
+        uint32_t slot = fnv1a_lower(norm) & dvd->path_ht_mask;
+        for (;;) {
+            int32_t idx = dvd->path_ht[slot];
+            if (idx < 0) return -1;
+            if (strcasecmp_ascii(dvd->nodes[idx].path, norm) == 0) {
+                return idx;
+            }
+            slot = (slot + 1u) & dvd->path_ht_mask;
+        }
+    }
     for (uint32_t i = 0; i < dvd->node_count; i++) {
         if (strcasecmp_ascii(dvd->nodes[i].path, norm) == 0) {
             return (int32_t)i;
@@ -517,11 +737,25 @@ VgcmResult vgcm_dvd_fast_open(VgcmDvd *dvd, int32_t entrynum, VgcmDvdFile *out_f
     const DvdFstNode *n = &dvd->nodes[entrynum];
     if (n->is_dir) return VGCM_ERR_INVALID_ARG;
     memset(out_file, 0, sizeof(*out_file));
-    out_file->dvd = dvd;
+    out_file->dvd      = dvd;
     out_file->entrynum = entrynum;
-    out_file->offset = n->offset;
-    out_file->length = n->length;
+    out_file->offset   = n->offset;
+    out_file->length   = n->length;
+    out_file->host_fd  = (intptr_t)-1;
     snprintf(out_file->host_path, sizeof(out_file->host_path), "%s", n->host_path);
+
+    if (!dvd->is_iso && out_file->host_path[0]) {
+#if defined(__vita__) && !defined(VITAGCM_HOST_ONLY)
+        SceUID fd = sceIoOpen(out_file->host_path, SCE_O_RDONLY, 0);
+        if (fd >= 0) out_file->host_fd = (intptr_t)fd;
+#elif !defined(_WIN32)
+        int fd = open(out_file->host_path, O_RDONLY);
+        if (fd >= 0) out_file->host_fd = (intptr_t)fd;
+#else
+        FILE *fp = fopen(out_file->host_path, "rb");
+        if (fp) out_file->host_fd = (intptr_t)fp;
+#endif
+    }
     return VGCM_OK;
 }
 
@@ -532,12 +766,27 @@ VgcmResult vgcm_dvd_open(VgcmDvd *dvd, const char *path, VgcmDvdFile *out_file) 
 }
 
 void vgcm_dvd_close(VgcmDvdFile *file) {
-    if (file) memset(file, 0, sizeof(*file));
+    if (!file) return;
+    if (file->host_fd != (intptr_t)-1 && file->host_fd != (intptr_t)0 && file->dvd && !file->dvd->is_iso) {
+#if defined(__vita__) && !defined(VITAGCM_HOST_ONLY)
+        sceIoClose((SceUID)file->host_fd);
+#elif !defined(_WIN32)
+        close((int)file->host_fd);
+#else
+        fclose((FILE *)file->host_fd);
+#endif
+    }
+    memset(file, 0, sizeof(*file));
+    file->host_fd = (intptr_t)-1;
 }
 
 int32_t vgcm_dvd_read_raw(VgcmDvd *dvd, void *dst, uint32_t length, uint64_t disc_offset) {
     if (!dvd || !dst) return VGCM_ERR_INVALID_ARG;
+#if defined(__vita__) && !defined(VITAGCM_HOST_ONLY)
+    if (!dvd->is_iso || dvd->iso_fd < 0) return VGCM_ERR_UNSUPPORTED;
+#else
     if (!dvd->is_iso || !dvd->iso_fp) return VGCM_ERR_UNSUPPORTED;
+#endif
     if (disc_offset >= dvd->iso_size) return 0;
     if ((uint64_t)length > dvd->iso_size - disc_offset) {
         length = (uint32_t)(dvd->iso_size - disc_offset);
@@ -545,11 +794,15 @@ int32_t vgcm_dvd_read_raw(VgcmDvd *dvd, void *dst, uint32_t length, uint64_t dis
     if (length == 0u) return 0;
 
     vgcm_mutex_lock(dvd->io_mtx);
+#if defined(__vita__) && !defined(VITAGCM_HOST_ONLY)
+    int32_t res = vita_pread_all(dvd->iso_fd, dst, length, disc_offset);
+#else
     int32_t res = VGCM_ERR_IO;
-    if (fseek(dvd->iso_fp, (long)disc_offset, SEEK_SET) == 0) {
+    if (host_fseek64(dvd->iso_fp, disc_offset, SEEK_SET)) {
         size_t got = fread(dst, 1, length, dvd->iso_fp);
         res = (int32_t)got;
     }
+#endif
     vgcm_mutex_unlock(dvd->io_mtx);
     return res;
 }
@@ -561,18 +814,51 @@ int32_t vgcm_dvd_read_sync(VgcmDvdFile *file, void *dst, uint32_t length, uint32
     if (length == 0u) return 0;
 
     if (file->dvd->is_iso) {
-        return vgcm_dvd_read_raw(file->dvd, dst, length,
-                                 (uint64_t)file->offset + (uint64_t)offset);
+        uint64_t base_off = (file->entrynum >= 0 && (uint32_t)file->entrynum < file->dvd->node_count)
+            ? file->dvd->nodes[file->entrynum].disc_offset
+            : ((uint64_t)file->offset << (file->dvd->is_wii ? 2u : 0u));
+        return vgcm_dvd_read_raw(file->dvd, dst, length, base_off + (uint64_t)offset);
     }
 
+    /* Directory mode: reuse open handle when available; fall back to transient open if none. */
+#if defined(__vita__) && !defined(VITAGCM_HOST_ONLY)
+    if (file->host_fd >= 0) {
+        return vita_pread_all((SceUID)file->host_fd, dst, length, (uint64_t)offset);
+    }
+    SceUID fd = sceIoOpen(file->host_path, SCE_O_RDONLY, 0);
+    if (fd < 0) return VGCM_ERR_IO;
+    int32_t res = vita_pread_all(fd, dst, length, (uint64_t)offset);
+    sceIoClose(fd);
+    return res;
+#elif !defined(_WIN32)
+    if (file->host_fd >= 0) {
+        return posix_pread_all((int)file->host_fd, dst, length, (uint64_t)offset);
+    }
+    int fd = open(file->host_path, O_RDONLY);
+    if (fd < 0) return VGCM_ERR_IO;
+    int32_t res = posix_pread_all(fd, dst, length, (uint64_t)offset);
+    close(fd);
+    return res;
+#else
+    if (file->host_fd != (intptr_t)-1 && file->host_fd != (intptr_t)0) {
+        FILE *fp = (FILE *)file->host_fd;
+        vgcm_mutex_lock(file->dvd->io_mtx);
+        int32_t res = VGCM_ERR_IO;
+        if (host_fseek64(fp, (uint64_t)offset, SEEK_SET)) {
+            res = (int32_t)fread(dst, 1, length, fp);
+        }
+        vgcm_mutex_unlock(file->dvd->io_mtx);
+        return res;
+    }
     FILE *fp = fopen(file->host_path, "rb");
     if (!fp) return VGCM_ERR_IO;
     int32_t res = VGCM_ERR_IO;
-    if (fseek(fp, (long)offset, SEEK_SET) == 0) {
+    if (host_fseek64(fp, (uint64_t)offset, SEEK_SET)) {
         res = (int32_t)fread(dst, 1, length, fp);
     }
     fclose(fp);
     return res;
+#endif
 }
 
 VgcmDvdAsyncReq *vgcm_dvd_read_async(VgcmDvdFile *file, void *dst, uint32_t length, uint32_t offset,
@@ -580,16 +866,39 @@ VgcmDvdAsyncReq *vgcm_dvd_read_async(VgcmDvdFile *file, void *dst, uint32_t leng
     if (!file || !file->dvd || !dst) return NULL;
     VgcmDvdAsyncReq *req = (VgcmDvdAsyncReq *)calloc(1, sizeof(VgcmDvdAsyncReq));
     if (!req) return NULL;
-    req->file = *file;
-    req->dst = dst;
-    req->length = length;
-    req->offset = offset;
-    req->cb = cb;
-    req->user = user;
-    req->status = VGCM_DVD_STATE_BUSY;
-    req->result = 0;
+    req->file         = *file;
+    /* Detach caller's open handle so closing `file` while async is in flight is always safe. */
+    req->file.host_fd = (intptr_t)-1;
+    req->dst          = dst;
+    req->length       = length;
+    req->offset       = offset;
+    req->cb           = cb;
+    req->user         = user;
+    req->status       = VGCM_DVD_STATE_BUSY;
+    req->result       = 0;
+
+#if defined(__vita__) && !defined(VITAGCM_HOST_ONLY)
+    req->done_sema = sceKernelCreateSema("vgcm_dvd_done", 0, 0, 1, NULL);
+    if (req->done_sema < 0) {
+        free(req);
+        return NULL;
+    }
+    req->sema_consumed = false;
+#else
+    if (pthread_mutex_init(&req->done_mtx, NULL) != 0) {
+        free(req);
+        return NULL;
+    }
+    if (pthread_cond_init(&req->done_cond, NULL) != 0) {
+        pthread_mutex_destroy(&req->done_mtx);
+        free(req);
+        return NULL;
+    }
+    req->done_flag = false;
+#endif
 
     VgcmDvd *dvd = file->dvd;
+#if defined(__vita__) && !defined(VITAGCM_HOST_ONLY)
     vgcm_mutex_lock(dvd->q_mtx);
     if (dvd->q_tail) {
         dvd->q_tail->next = req;
@@ -599,27 +908,67 @@ VgcmDvdAsyncReq *vgcm_dvd_read_async(VgcmDvdFile *file, void *dst, uint32_t leng
         dvd->q_tail = req;
     }
     vgcm_mutex_unlock(dvd->q_mtx);
-    dvd_signal_worker(dvd);
+    if (dvd->wake_sema >= 0) sceKernelSignalSema(dvd->wake_sema, 1);
+#else
+    pthread_mutex_lock(&dvd->wake_mtx);
+    if (dvd->q_tail) {
+        dvd->q_tail->next = req;
+        dvd->q_tail = req;
+    } else {
+        dvd->q_head = req;
+        dvd->q_tail = req;
+    }
+    pthread_cond_signal(&dvd->wake_cond);
+    pthread_mutex_unlock(&dvd->wake_mtx);
+#endif
     return req;
 }
 
 VgcmDvdStatus vgcm_dvd_req_status(const VgcmDvdAsyncReq *req) {
     if (!req) return VGCM_DVD_STATE_ERROR;
-    return (VgcmDvdStatus)req->status;
+    return (VgcmDvdStatus)__atomic_load_n(&req->status, __ATOMIC_ACQUIRE);
 }
 
 int32_t vgcm_dvd_req_wait(VgcmDvdAsyncReq *req) {
     if (!req) return VGCM_ERR_INVALID_ARG;
-    while (req->status == VGCM_DVD_STATE_BUSY) {
-        vgcm_os_sleep_us(500u);
+#if defined(__vita__) && !defined(VITAGCM_HOST_ONLY)
+    if (!req->sema_consumed) {
+        sceKernelWaitSema(req->done_sema, 1, NULL);
+        req->sema_consumed = true;
     }
+    (void)__atomic_load_n(&req->status, __ATOMIC_ACQUIRE);
+#else
+    if (__atomic_load_n(&req->status, __ATOMIC_ACQUIRE) == VGCM_DVD_STATE_BUSY) {
+        pthread_mutex_lock(&req->done_mtx);
+        while (!req->done_flag) {
+            pthread_cond_wait(&req->done_cond, &req->done_mtx);
+        }
+        pthread_mutex_unlock(&req->done_mtx);
+        (void)__atomic_load_n(&req->status, __ATOMIC_ACQUIRE);
+    }
+#endif
     return req->result;
 }
 
 void vgcm_dvd_req_free(VgcmDvdAsyncReq *req) {
     if (!req) return;
-    if (req->status == VGCM_DVD_STATE_BUSY) {
-        vgcm_dvd_req_wait(req);
+#if defined(__vita__) && !defined(VITAGCM_HOST_ONLY)
+    if (!req->sema_consumed) {
+        sceKernelWaitSema(req->done_sema, 1, NULL);
+        req->sema_consumed = true;
     }
+    if (req->done_sema >= 0) {
+        sceKernelDeleteSema(req->done_sema);
+        req->done_sema = -1;
+    }
+#else
+    pthread_mutex_lock(&req->done_mtx);
+    while (!req->done_flag) {
+        pthread_cond_wait(&req->done_cond, &req->done_mtx);
+    }
+    pthread_mutex_unlock(&req->done_mtx);
+    pthread_cond_destroy(&req->done_cond);
+    pthread_mutex_destroy(&req->done_mtx);
+#endif
     free(req);
 }

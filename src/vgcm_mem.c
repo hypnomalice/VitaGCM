@@ -24,18 +24,27 @@ struct VgcmMem {
 #endif
 };
 
-static uint32_t align_up_u32(uint32_t val, uint32_t align) {
+static bool align_up_u32_checked(uint32_t val, uint32_t align, uint32_t *out) {
     if (align < 4u) align = 4u;
+    if (val > UINT32_MAX - (align - 1u)) return false;
     uint32_t mask = align - 1u;
     if ((align & mask) != 0u) {
-        return ((val + align - 1u) / align) * align;
+        uint64_t res = (((uint64_t)val + (uint64_t)align - 1ull) / (uint64_t)align) * (uint64_t)align;
+        if (res > UINT32_MAX) return false;
+        *out = (uint32_t)res;
+        return true;
     }
-    return (val + mask) & ~mask;
+    *out = (val + mask) & ~mask;
+    return true;
 }
 
 static uint8_t *alloc_block(const char *name, uint32_t size, void *uid_out) {
 #if defined(__vita__) && !defined(VITAGCM_HOST_ONLY)
-    uint32_t aligned = align_up_u32(size, 4096u);
+    uint32_t aligned = 0u;
+    if (!align_up_u32_checked(size, 4096u, &aligned)) {
+        *(SceUID *)uid_out = -1;
+        return NULL;
+    }
     SceUID uid = sceKernelAllocMemBlock(name, SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, (int)aligned, NULL);
     if (uid < 0) {
         *(SceUID *)uid_out = -1;
@@ -67,7 +76,11 @@ VgcmMem *vgcm_mem_create(const VgcmMemConfig *cfg) {
     if (m->arena_start >= m->mem1_size) {
         m->arena_start = m->mem1_size / 8u;
     }
-    m->arena_start = align_up_u32(m->arena_start, 32u);
+    uint32_t aligned_arena = 0u;
+    if (!align_up_u32_checked(m->arena_start, 32u, &aligned_arena) || aligned_arena > m->mem1_size) {
+        aligned_arena = m->mem1_size & ~31u;
+    }
+    m->arena_start = aligned_arena;
     m->arena_cursor = m->arena_start;
     m->arena_peak = 0u;
     m->ar_cursor = 0u;
@@ -151,8 +164,11 @@ VgcmResult vgcm_ar_dma(VgcmMem *mem, VgcmArDmaDir dir,
 
 uint32_t vgcm_ar_alloc(VgcmMem *mem, uint32_t size_bytes) {
     if (!mem || size_bytes == 0u) return UINT32_MAX;
-    uint32_t aligned = align_up_u32(size_bytes, 32u);
-    if (aligned > mem->aram_size - mem->ar_cursor) return UINT32_MAX;
+    uint32_t aligned = 0u;
+    if (!align_up_u32_checked(size_bytes, 32u, &aligned)) return UINT32_MAX;
+    if (mem->ar_cursor >= mem->aram_size || aligned > mem->aram_size - mem->ar_cursor) {
+        return UINT32_MAX;
+    }
     uint32_t addr = mem->ar_cursor;
     mem->ar_cursor += aligned;
     return addr;
@@ -165,7 +181,8 @@ void vgcm_ar_reset(VgcmMem *mem) {
 uint32_t vgcm_arena_alloc(VgcmMem *mem, uint32_t size_bytes, uint32_t align) {
     if (!mem || size_bytes == 0u) return 0u;
     if (align < 32u) align = 32u;
-    uint32_t aligned_start = align_up_u32(mem->arena_cursor, align);
+    uint32_t aligned_start = 0u;
+    if (!align_up_u32_checked(mem->arena_cursor, align, &aligned_start)) return 0u;
     if (aligned_start >= mem->mem1_size || size_bytes > mem->mem1_size - aligned_start) {
         return 0u;
     }

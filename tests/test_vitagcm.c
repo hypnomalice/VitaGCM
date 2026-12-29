@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #define _POSIX_C_SOURCE 200809L
+#undef NDEBUG
 #include <vitagcm/vitagcm.h>
 #include <assert.h>
 #include <stdio.h>
@@ -85,13 +86,53 @@ static void write_synthetic_gcm(const char *path) {
     fclose(fp);
 }
 
+static void write_synthetic_wii(const char *path) {
+    /* Synthetic Wii partition layout verifying << 2 offset scaling:
+     * 0x0018: VGCM_DISC_MAGIC_WII
+     * 0x0420: DOL offset >> 2 (0x0500 >> 2)
+     * 0x0424: FST offset >> 2 (0x0800 >> 2)
+     * 0x0428: FST size   >> 2 (aligned up to 4 bytes)
+     * 0x1000: /wii.txt ("WII_SHIFT2_OK!")
+     */
+    uint8_t img[0x1200];
+    memset(img, 0, sizeof(img));
+
+    memcpy(img + 0x00, "RMGE01", 6);
+    vgcm_write_be32(img + 0x18, VGCM_DISC_MAGIC_WII);
+    memcpy(img + 0x20, "Synthetic Wii Test Disc", 23);
+
+    const char *fname = "wii.txt";
+    uint32_t fst_bytes = (2u * 12u + (uint32_t)strlen(fname) + 1u + 3u) & ~3u;
+    vgcm_write_be32(img + 0x420, 0x0500u >> 2);
+    vgcm_write_be32(img + 0x424, 0x0800u >> 2);
+    vgcm_write_be32(img + 0x428, fst_bytes >> 2);
+    vgcm_write_be32(img + 0x42C, fst_bytes >> 2);
+
+    uint8_t *fst = img + 0x0800;
+    fst[0] = 1;
+    vgcm_write_be32(fst + 8, 2u);
+    fst[12 + 0] = 0;
+    vgcm_write_be32(fst + 12 + 4, 0x1000u >> 2); /* scaled >> 2 */
+    vgcm_write_be32(fst + 12 + 8, 14u);
+    strcpy((char *)(fst + 24), fname);
+    memcpy(img + 0x1000, "WII_SHIFT2_OK!", 14);
+
+    FILE *fp = fopen(path, "wb");
+    assert(fp != NULL);
+    assert(fwrite(img, 1, sizeof(img), fp) == sizeof(img));
+    fclose(fp);
+}
+
 int main(void) {
-    /* 1. OS clock & mutex */
+    /* 1. OS clock, overflow-safe conversions & mutex */
     uint64_t t0 = vgcm_os_get_time();
     vgcm_os_sleep_us(2000u);
     uint64_t t1 = vgcm_os_get_time();
     assert(t1 > t0);
     assert(vgcm_os_ticks_to_usec(t1 - t0) >= 1000ull);
+    /* Verify large tick/usec conversions do not overflow 64-bit intermediate products */
+    uint64_t big_us = 1000000000000ull; /* ~11.5 days */
+    assert(vgcm_os_ticks_to_usec(vgcm_os_usec_to_ticks(big_us)) == big_us);
 
     VgcmMutex *mtx = vgcm_mutex_create("test");
     assert(mtx != NULL);
@@ -120,6 +161,9 @@ int main(void) {
     VgcmMemStats ms;
     vgcm_mem_get_stats(mem, &ms);
     assert(ms.ar_dma_count == 2u && ms.ar_dma_bytes == 2048u);
+    /* 32-bit align wrap guards */
+    assert(vgcm_ar_alloc(mem, UINT32_MAX - 8u) == UINT32_MAX);
+    assert(vgcm_arena_alloc(mem, UINT32_MAX - 8u, 32u) == 0u);
     vgcm_mem_destroy(mem);
 
     /* 3. DVD ISO mount + sync & async reads */
@@ -153,7 +197,22 @@ int main(void) {
     vgcm_dvd_unmount(dvd);
     remove(iso_path);
 
-    /* 4. DVD extracted directory mount */
+    /* 3b. Synthetic Wii ISO << 2 offset scaling */
+    const char *wii_path = "/tmp/test_vitagcm_wii.iso";
+    write_synthetic_wii(wii_path);
+    VgcmDvd *wdvd = vgcm_dvd_mount_iso(wii_path, &err);
+    assert(wdvd != NULL && err == VGCM_OK);
+    assert(vgcm_dvd_get_header(wdvd)->magic == VGCM_DISC_MAGIC_WII);
+    VgcmDvdFile wfh;
+    assert(vgcm_dvd_open(wdvd, "/WII.TXT", &wfh) == VGCM_OK);
+    char wtxt[32] = {0};
+    assert(vgcm_dvd_read_sync(&wfh, wtxt, 14u, 0u) == 14);
+    assert(strcmp(wtxt, "WII_SHIFT2_OK!") == 0);
+    vgcm_dvd_close(&wfh);
+    vgcm_dvd_unmount(wdvd);
+    remove(wii_path);
+
+    /* 4. DVD extracted directory mount (exercises persistent FD + close + async after close) */
     mkdir("/tmp/test_vitagcm_dir", 0755);
     mkdir("/tmp/test_vitagcm_dir/sub", 0755);
     FILE *df = fopen("/tmp/test_vitagcm_dir/sub/test.dat", "wb");
@@ -168,6 +227,13 @@ int main(void) {
     char dbuf[16] = {0};
     assert(vgcm_dvd_read_sync(&dfh, dbuf, 11u, 0u) == 11);
     assert(strcmp(dbuf, "DIR_MODE_OK") == 0);
+    char abuf[16] = {0};
+    VgcmDvdAsyncReq *dreq = vgcm_dvd_read_async(&dfh, abuf, 11u, 0u, NULL, NULL);
+    assert(dreq != NULL);
+    vgcm_dvd_close(&dfh);
+    assert(vgcm_dvd_req_wait(dreq) == 11);
+    assert(strcmp(abuf, "DIR_MODE_OK") == 0);
+    vgcm_dvd_req_free(dreq);
     vgcm_dvd_unmount(ddvd);
     remove("/tmp/test_vitagcm_dir/sub/test.dat");
 
@@ -176,6 +242,8 @@ int main(void) {
     assert(card != NULL && err == VGCM_OK);
     vgcm_card_delete(card, "save0");
     vgcm_card_delete(card, "save1");
+    /* Enforce VGCM_CARD_MAX_BLOCKS limit */
+    assert(vgcm_card_create(card, "too_big", (VGCM_CARD_MAX_BLOCKS + 1u) * VGCM_CARD_SECTOR_SIZE) == VGCM_ERR_NO_SPACE);
     assert(vgcm_card_create(card, "save0", VGCM_CARD_SECTOR_SIZE) == VGCM_OK);
     const char payload[] = "BILLY_HATCHER_SAVE_DATA_V1";
     assert(vgcm_card_write(card, "save0", payload, (uint32_t)sizeof(payload), 16u) == VGCM_OK);
@@ -191,6 +259,17 @@ int main(void) {
     assert(vgcm_card_free_space(card, &fbytes, &ffiles) == VGCM_OK);
     assert(fbytes == (VGCM_CARD_MAX_BLOCKS - 1u) * VGCM_CARD_SECTOR_SIZE);
     assert(vgcm_card_delete(card, "save1") == VGCM_OK);
+    /* Corrupt .gci header claiming bogus huge length must be rejected safely before malloc */
+    FILE *bad_gci = fopen("/tmp/test_vitagcm_card/corrupt.gci", "wb");
+    assert(bad_gci != NULL);
+    uint8_t bad_hdr[64];
+    memset(bad_hdr, 0, sizeof(bad_hdr));
+    vgcm_write_be32(bad_hdr + 0x3C, 0x7FFFFFFFu);
+    assert(fwrite(bad_hdr, 1, sizeof(bad_hdr), bad_gci) == sizeof(bad_hdr));
+    fclose(bad_gci);
+    assert(vgcm_card_read(card, "corrupt", rback, 4u, 0u) == VGCM_ERR_BAD_FORMAT);
+    assert(vgcm_card_write(card, "corrupt", payload, 4u, 0u) == VGCM_ERR_BAD_FORMAT);
+    assert(vgcm_card_delete(card, "corrupt") == VGCM_OK);
     vgcm_card_unmount(card);
 
     printf("[PASS] test_vitagcm (OS clock/mutex, MEM1/ARAM DMA, ISO+Dir DVD sync/async, CARD atomic saves)\n");

@@ -46,6 +46,7 @@ typedef struct VgcmDvdFile {
     uint32_t offset;
     uint32_t length;
     char     host_path[512];  /* Used in directory mount mode */
+    intptr_t host_fd;         /* Open file handle in directory mode (-1 if none) */
 } VgcmDvdFile;
 
 typedef struct VgcmDvdAsyncReq VgcmDvdAsyncReq;

@@ -9,16 +9,32 @@
 #include <stdlib.h>
 #include <string.h>
 
+static uint32_t g_boot_state = 0u; /* 0 = uninit, 1 = initializing, 2 = ready */
+static uint64_t g_boot_usec  = 0ull;
+
+static uint64_t vgcm_boot_usec(uint64_t now) {
+    if (__atomic_load_n(&g_boot_state, __ATOMIC_ACQUIRE) != 2u) {
+        uint32_t expected = 0u;
+        if (__atomic_compare_exchange_n(&g_boot_state, &expected, 1u, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            g_boot_usec = now;
+            __atomic_store_n(&g_boot_state, 2u, __ATOMIC_RELEASE);
+        } else {
+            while (__atomic_load_n(&g_boot_state, __ATOMIC_ACQUIRE) != 2u) {
+            }
+        }
+    }
+    return g_boot_usec;
+}
+
 #if defined(__vita__) && !defined(VITAGCM_HOST_ONLY)
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
 
-static uint64_t g_boot_usec = 0;
-
 uint64_t vgcm_os_get_usec(void) {
-    uint64_t now = sceKernelGetProcessTimeWide();
-    if (g_boot_usec == 0) g_boot_usec = now;
-    return now - g_boot_usec;
+    uint64_t now  = (uint64_t)sceKernelGetProcessTimeWide();
+    uint64_t boot = vgcm_boot_usec(now);
+    return (now >= boot) ? (now - boot) : 0ull;
 }
 
 void vgcm_os_sleep_us(uint32_t usec) {
@@ -104,8 +120,6 @@ void vgcm_thread_join_and_destroy(VgcmThread *thr) {
 #include <pthread.h>
 #include <time.h>
 
-static uint64_t g_boot_usec = 0;
-
 static uint64_t host_now_usec(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -113,9 +127,9 @@ static uint64_t host_now_usec(void) {
 }
 
 uint64_t vgcm_os_get_usec(void) {
-    uint64_t now = host_now_usec();
-    if (g_boot_usec == 0) g_boot_usec = now;
-    return now - g_boot_usec;
+    uint64_t now  = host_now_usec();
+    uint64_t boot = vgcm_boot_usec(now);
+    return (now >= boot) ? (now - boot) : 0ull;
 }
 
 void vgcm_os_sleep_us(uint32_t usec) {

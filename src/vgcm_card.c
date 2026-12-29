@@ -3,6 +3,9 @@
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
+#ifndef _FILE_OFFSET_BITS
+#define _FILE_OFFSET_BITS 64
+#endif
 #endif
 
 #include <vitagcm/vitagcm_card.h>
@@ -97,9 +100,44 @@ static void encode_gci_header(uint8_t hdr[GCI_HEADER_SIZE], const VgcmCardStat *
     vgcm_write_be16(hdr + 0x32, st->icon_speed);
     hdr[0x34] = st->permissions;
     hdr[0x35] = st->copy_times;
-    uint16_t blocks = (uint16_t)((st->length + VGCM_CARD_SECTOR_SIZE - 1u) / VGCM_CARD_SECTOR_SIZE);
+    uint64_t blocks64 = ((uint64_t)st->length + VGCM_CARD_SECTOR_SIZE - 1ull) / VGCM_CARD_SECTOR_SIZE;
+    uint16_t blocks = (blocks64 > UINT16_MAX) ? UINT16_MAX : (uint16_t)blocks64;
     vgcm_write_be16(hdr + 0x38, blocks);
     vgcm_write_be32(hdr + 0x3C, st->length);
+}
+
+static bool get_fp_size(FILE *fp, uint64_t *out_size) {
+#if defined(__vita__) && !defined(VITAGCM_HOST_ONLY)
+    long cur = ftell(fp);
+    if (cur < 0 || fseek(fp, 0, SEEK_END) != 0) return false;
+    long end = ftell(fp);
+    if (end < 0 || fseek(fp, cur, SEEK_SET) != 0) return false;
+    *out_size = (uint64_t)end;
+    return true;
+#elif defined(_WIN32)
+    __int64 cur = _ftelli64(fp);
+    if (cur < 0 || _fseeki64(fp, 0, SEEK_END) != 0) return false;
+    __int64 end = _ftelli64(fp);
+    if (end < 0 || _fseeki64(fp, cur, SEEK_SET) != 0) return false;
+    *out_size = (uint64_t)end;
+    return true;
+#else
+    off_t cur = ftello(fp);
+    if (cur < 0 || fseeko(fp, 0, SEEK_END) != 0) return false;
+    off_t end = ftello(fp);
+    if (end < 0 || fseeko(fp, cur, SEEK_SET) != 0) return false;
+    *out_size = (uint64_t)end;
+    return true;
+#endif
+}
+
+static bool validate_gci_payload_length(FILE *fp, uint32_t length) {
+    if (length == 0u) return false;
+    uint64_t max_card_bytes = (uint64_t)VGCM_CARD_MAX_BLOCKS * VGCM_CARD_SECTOR_SIZE;
+    if ((uint64_t)length > max_card_bytes) return false;
+    uint64_t fsz = 0ull;
+    if (!get_fp_size(fp, &fsz) || fsz < GCI_HEADER_SIZE) return false;
+    return (uint64_t)length <= (fsz - GCI_HEADER_SIZE);
 }
 
 static void decode_gci_header(const uint8_t hdr[GCI_HEADER_SIZE], VgcmCardStat *st) {
@@ -120,26 +158,70 @@ static void decode_gci_header(const uint8_t hdr[GCI_HEADER_SIZE], VgcmCardStat *
     st->length = vgcm_read_be32(hdr + 0x3C);
 }
 
+#if defined(__vita__) && !defined(VITAGCM_HOST_ONLY)
+static bool vita_write_all(SceUID fd, const uint8_t *buf, uint32_t len) {
+    uint32_t done = 0u;
+    while (done < len) {
+        SceSSize w = sceIoWrite(fd, buf + done, (SceSize)(len - done));
+        if (w <= 0) return false;
+        done += (uint32_t)w;
+    }
+    return true;
+}
+#endif
+
 static VgcmResult atomic_write_file(const char *path, const uint8_t *hdr, const uint8_t *payload, uint32_t len) {
-    char tmp_path[520];
-    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+    char tmp_path[528];
+    int n_tmp = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+    if (n_tmp < 0 || (size_t)n_tmp >= sizeof(tmp_path)) return VGCM_ERR_INVALID_ARG;
+
+#if defined(__vita__) && !defined(VITAGCM_HOST_ONLY)
+    SceUID fd = sceIoOpen(tmp_path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
+    if (fd < 0) return VGCM_ERR_IO;
+    bool ok = vita_write_all(fd, hdr, GCI_HEADER_SIZE);
+    if (ok && len > 0u) ok = vita_write_all(fd, payload, len);
+    if (sceIoClose(fd) < 0) ok = false;
+    if (!ok) {
+        sceIoRemove(tmp_path);
+        return VGCM_ERR_IO;
+    }
+
+    /* Preserve previous save in a .bak file during swap so rename failure never destroys data. */
+    char bak_path[528];
+    int n_bak = snprintf(bak_path, sizeof(bak_path), "%s.bak", path);
+    if (n_bak < 0 || (size_t)n_bak >= sizeof(bak_path)) {
+        sceIoRemove(tmp_path);
+        return VGCM_ERR_INVALID_ARG;
+    }
+    SceIoStat st_exist;
+    bool existed = (sceIoGetstat(path, &st_exist) >= 0);
+    if (existed) {
+        sceIoRemove(bak_path);
+        if (sceIoRename(path, bak_path) < 0) {
+            sceIoRemove(tmp_path);
+            return VGCM_ERR_IO;
+        }
+    }
+    if (sceIoRename(tmp_path, path) < 0) {
+        if (existed) sceIoRename(bak_path, path);
+        sceIoRemove(tmp_path);
+        return VGCM_ERR_IO;
+    }
+    if (existed) sceIoRemove(bak_path);
+#else
     FILE *fp = fopen(tmp_path, "wb");
     if (!fp) return VGCM_ERR_IO;
     bool ok = (fwrite(hdr, 1, GCI_HEADER_SIZE, fp) == GCI_HEADER_SIZE);
-    if (ok && len > 0) ok = (fwrite(payload, 1, len, fp) == len);
+    if (ok && len > 0u) ok = (fwrite(payload, 1, len, fp) == len);
     if (fflush(fp) != 0) ok = false;
-    fclose(fp);
+    if (fclose(fp) != 0) ok = false;
     if (!ok) {
         remove(tmp_path);
         return VGCM_ERR_IO;
     }
-#if defined(__vita__) && !defined(VITAGCM_HOST_ONLY)
-    sceIoRemove(path);
-    if (sceIoRename(tmp_path, path) < 0) {
-        sceIoRemove(tmp_path);
-        return VGCM_ERR_IO;
-    }
-#else
+#if defined(_WIN32)
+    remove(path);
+#endif
     if (rename(tmp_path, path) != 0) {
         remove(tmp_path);
         return VGCM_ERR_IO;
@@ -176,6 +258,11 @@ void vgcm_card_unmount(VgcmCard *card) {
 
 VgcmResult vgcm_card_create(VgcmCard *card, const char *filename, uint32_t length) {
     if (!card || !filename || length == 0u) return VGCM_ERR_INVALID_ARG;
+    uint64_t req_blocks = ((uint64_t)length + VGCM_CARD_SECTOR_SIZE - 1ull) / VGCM_CARD_SECTOR_SIZE;
+    if (req_blocks == 0ull || req_blocks > VGCM_CARD_MAX_BLOCKS) {
+        return VGCM_ERR_NO_SPACE;
+    }
+
     char path[512];
     if (!build_gci_path(card, filename, path, sizeof(path))) return VGCM_ERR_INVALID_ARG;
 
@@ -183,6 +270,14 @@ VgcmResult vgcm_card_create(VgcmCard *card, const char *filename, uint32_t lengt
     if (check) {
         fclose(check);
         return VGCM_ERR_EXISTS;
+    }
+
+    uint32_t free_bytes = 0u, free_files = 0u;
+    if (vgcm_card_free_space(card, &free_bytes, &free_files) == VGCM_OK) {
+        uint32_t free_blocks = free_bytes / VGCM_CARD_SECTOR_SIZE;
+        if (free_files == 0u || req_blocks > (uint64_t)free_blocks) {
+            return VGCM_ERR_NO_SPACE;
+        }
     }
 
     VgcmCardStat st;
@@ -212,10 +307,14 @@ VgcmResult vgcm_card_stat(VgcmCard *card, const char *filename, VgcmCardStat *ou
     if (!fp) return VGCM_ERR_NOT_FOUND;
     uint8_t hdr[GCI_HEADER_SIZE];
     size_t got = fread(hdr, 1, GCI_HEADER_SIZE, fp);
-    fclose(fp);
-    if (got != GCI_HEADER_SIZE) return VGCM_ERR_BAD_FORMAT;
+    if (got != GCI_HEADER_SIZE) {
+        fclose(fp);
+        return VGCM_ERR_BAD_FORMAT;
+    }
     decode_gci_header(hdr, out_stat);
-    return VGCM_OK;
+    bool valid = validate_gci_payload_length(fp, out_stat->length);
+    fclose(fp);
+    return valid ? VGCM_OK : VGCM_ERR_BAD_FORMAT;
 }
 
 VgcmResult vgcm_card_read(VgcmCard *card, const char *filename, void *dst,
@@ -233,6 +332,10 @@ VgcmResult vgcm_card_read(VgcmCard *card, const char *filename, void *dst,
     }
     VgcmCardStat st;
     decode_gci_header(hdr, &st);
+    if (!validate_gci_payload_length(fp, st.length)) {
+        fclose(fp);
+        return VGCM_ERR_BAD_FORMAT;
+    }
     if (offset > st.length || length > st.length - offset) {
         fclose(fp);
         return VGCM_ERR_OUT_OF_RANGE;
@@ -261,6 +364,10 @@ VgcmResult vgcm_card_write(VgcmCard *card, const char *filename, const void *src
     }
     VgcmCardStat st;
     decode_gci_header(hdr, &st);
+    if (!validate_gci_payload_length(fp, st.length)) {
+        fclose(fp);
+        return VGCM_ERR_BAD_FORMAT;
+    }
     if (offset > st.length || length > st.length - offset) {
         fclose(fp);
         return VGCM_ERR_OUT_OF_RANGE;
@@ -313,12 +420,16 @@ VgcmResult vgcm_card_rename(VgcmCard *card, const char *old_name, const char *ne
     }
     VgcmCardStat st;
     decode_gci_header(hdr, &st);
-    uint8_t *buf = (uint8_t *)malloc(st.length ? st.length : 1u);
+    if (!validate_gci_payload_length(fp, st.length)) {
+        fclose(fp);
+        return VGCM_ERR_BAD_FORMAT;
+    }
+    uint8_t *buf = (uint8_t *)malloc(st.length);
     if (!buf) {
         fclose(fp);
         return VGCM_ERR_NO_MEM;
     }
-    if (st.length > 0 && fread(buf, 1, st.length, fp) != st.length) {
+    if (fread(buf, 1, st.length, fp) != st.length) {
         free(buf);
         fclose(fp);
         return VGCM_ERR_IO;
@@ -331,14 +442,18 @@ VgcmResult vgcm_card_rename(VgcmCard *card, const char *old_name, const char *ne
     VgcmResult res = atomic_write_file(new_path, hdr, buf, st.length);
     free(buf);
     if (res == VGCM_OK && strcmp(old_path, new_path) != 0) {
+#if defined(__vita__) && !defined(VITAGCM_HOST_ONLY)
+        sceIoRemove(old_path);
+#else
         remove(old_path);
+#endif
     }
     return res;
 }
 
 VgcmResult vgcm_card_free_space(VgcmCard *card, uint32_t *out_free_bytes, uint32_t *out_free_files) {
     if (!card) return VGCM_ERR_INVALID_ARG;
-    uint32_t used_blocks = 0;
+    uint64_t used_blocks = 0;
     uint32_t used_files = 0;
 
 #if defined(__vita__) && !defined(VITAGCM_HOST_ONLY)
@@ -350,8 +465,9 @@ VgcmResult vgcm_card_free_space(VgcmCard *card, uint32_t *out_free_bytes, uint32
             size_t nl = strlen(ent.d_name);
             if (nl > 4 && strcmp(ent.d_name + nl - 4, ".gci") == 0) {
                 used_files++;
-                uint32_t payload = ent.d_stat.st_size > GCI_HEADER_SIZE ? (uint32_t)(ent.d_stat.st_size - GCI_HEADER_SIZE) : 0u;
-                used_blocks += (payload + VGCM_CARD_SECTOR_SIZE - 1u) / VGCM_CARD_SECTOR_SIZE;
+                uint64_t payload = (ent.d_stat.st_size > (SceOff)GCI_HEADER_SIZE)
+                    ? (uint64_t)(ent.d_stat.st_size - (SceOff)GCI_HEADER_SIZE) : 0ull;
+                used_blocks += (payload + VGCM_CARD_SECTOR_SIZE - 1ull) / VGCM_CARD_SECTOR_SIZE;
             }
             memset(&ent, 0, sizeof(ent));
         }
@@ -369,8 +485,9 @@ VgcmResult vgcm_card_free_space(VgcmCard *card, uint32_t *out_free_bytes, uint32
                 struct stat st;
                 if (stat(full, &st) == 0 && S_ISREG(st.st_mode)) {
                     used_files++;
-                    uint32_t payload = (uint32_t)st.st_size > GCI_HEADER_SIZE ? (uint32_t)st.st_size - GCI_HEADER_SIZE : 0u;
-                    used_blocks += (payload + VGCM_CARD_SECTOR_SIZE - 1u) / VGCM_CARD_SECTOR_SIZE;
+                    uint64_t payload = ((uint64_t)st.st_size > GCI_HEADER_SIZE)
+                        ? ((uint64_t)st.st_size - GCI_HEADER_SIZE) : 0ull;
+                    used_blocks += (payload + VGCM_CARD_SECTOR_SIZE - 1ull) / VGCM_CARD_SECTOR_SIZE;
                 }
             }
         }
@@ -378,7 +495,8 @@ VgcmResult vgcm_card_free_space(VgcmCard *card, uint32_t *out_free_bytes, uint32
     }
 #endif
 
-    uint32_t free_blocks = (used_blocks < VGCM_CARD_MAX_BLOCKS) ? (VGCM_CARD_MAX_BLOCKS - used_blocks) : 0u;
+    uint32_t free_blocks = (used_blocks < VGCM_CARD_MAX_BLOCKS)
+        ? (uint32_t)(VGCM_CARD_MAX_BLOCKS - used_blocks) : 0u;
     if (out_free_bytes) *out_free_bytes = free_blocks * VGCM_CARD_SECTOR_SIZE;
     if (out_free_files) *out_free_files = (used_files < 127u) ? (127u - used_files) : 0u;
     return VGCM_OK;
